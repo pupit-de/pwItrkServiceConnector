@@ -1,359 +1,295 @@
 <?php namespace ProcessWire;
 /**
- * ItrechtConnector
+ * ItrkService
  *
+ * Nimmt Rechtstexte der IT-Recht Kanzlei entgegen (Schnittstelle unter /itrkapi) und schreibt sie in die eingestellten Seiten.
  *
  * By .pupit GmbH (https://www.pupit.de)
+ *
+ * 0.2.0 (29.12.2026): Schlüssel aus random_bytes, Vergleich mit hash_equals, keine IP-Adressen mehr im Protokoll,
+ * läuft auch ohne LanguageSupport, prüft Seite und Feld vor dem Speichern, speichert unformatiert.
+ * 0.3.0 (29.12.2026): hebt vor jeder Übertragung die vorige Fassung auf und kann sie zurückholen, lehnt Texte mit Skripten ab,
+ * zeigt den Token nicht mehr an, sondern nur einen Knopf zum Kopieren. 0.3.1: nennt immer die Hauptdomain aus SeoMaestro.
  */
 
 class ItrkService extends Process
 {
-
     const pageName = 'itrkservice';
     const apiPageName = 'itrkapi';
-    const rechtstext_type_values = array('agb','datenschutz','widerruf','impressum');
+    const rechtstext_type_values = array('agb', 'datenschutz', 'widerruf', 'impressum');
     const initKey = 'x';
 
     public static function getModuleInfo()
     {
         return array(
-            'title' => __('ITRK-Service'),
-            'version' => '0.1.0.0',
-            'summary' => '',
+            'title' => 'IT-Recht Kanzlei: Rechtstexte',
+            'version' => '0.3.1',
+            'summary' => 'Übernimmt Rechtstexte (Impressum, Datenschutz …) automatisch von der IT-Recht Kanzlei.',
+            'author' => '.pupit GmbH',
+            'icon' => 'balance-scale',
             'autoload' => true,
-            'requires' => array('ProcessWire>=3.0.145', 'PHP>=7.3'),
+            'singular' => true,
+            'requires' => array('ProcessWire>=3.0.145', 'PHP>=7.4'),
         );
     }
 
-    public static function generateToken(): string{
-        return md5(uniqid('', true));
-    }
-
-
-    static protected function getDefaultData()
+    public static function generateToken(): string
     {
-        return array(
-            'token' => '',
-            'endpoints' => array()
-        );
+        return bin2hex(random_bytes(16));
     }
 
-    public function __construct()
+    protected static function getDefaultData()
     {
-
+        return array('token' => '', 'endpoints' => array());
     }
 
-    public function ___executeEdit(){
-        $this->config->scripts->add(
-            __DIR__ . '/' . 'ItrkService.js'
-        );
-
-        $endpoints = $this->endpoints;
-        $thatEndpointKey = null;
-        foreach ($endpoints as $key => $endpoint){
-            if ($endpoint['r'] == $this->input->get('r') && $endpoint['l'] == $this->input->get('l')){
-                $thatEndpointKey = $key;
-                break;
-            }
-        }
-
-        if ($this->input->post('save')){
-            $endpoints[$thatEndpointKey]['p'] = $this->input->post('page');
-            $endpoints[$thatEndpointKey]['f'] = $this->input->post('field');
-            $endpoints[$thatEndpointKey]['lc'] = self::initKey;
-
-            $this->modules->saveConfig($this, 'endpoints', $endpoints);
-            $this->modules->saveConfig($this, 'token', $this->token);
-            $this->message('Einstellungen gespeichert');
-        }
-
-        $form = $this->modules->get('InputfieldForm');
-        $form->id = 'editForm';
-        $form->action = 'edit?r='.$this->input->get('r').'&l='.$this->input->get('l');
-
-        $fieldset = $this->modules->get('InputfieldFieldset');
-        $fieldset->label = 'Angaben zur Konfiguration - ' . $this->input->get('r') . ' (' . $this->languages->get($this->input->get('l'))->name . ')';
-
-        $tokenField = $this->modules->get('InputfieldMarkup');
-        $tokenField->label = "API-Token";
-        $tokenField->value = $this->token;
-
-        $fieldset->add($tokenField);
-
-        $urlField = $this->modules->get('InputfieldMarkup');
-        $urlField->label = "Ihre (Shop-)URL";
-        $urlField->value = $this->pages->get(1)->httpUrl;
-
-        $fieldset->add($urlField);
-
-        $form->add($fieldset);
-
-        $fieldset = $this->modules->get('InputfieldFieldset');
-        $fieldset->label = 'Einstellungen - ' . $this->input->get('r') . ' (' . $this->languages->get($this->input->get('l'))->name . ')';
-
-        $page = $this->modules->get('InputfieldPage');
-        $page->name = 'page';
-        $page->id = 'page';
-        $page->label = 'Seite';
-        $page->columnWidth = 50;
-        $page->parent_id = 1;
-        $page->inputfield = 'InputfieldPageListSelect';
-        $page->getInputfield()->value = $this->input->post('page') ?? $endpoints[$thatEndpointKey]['p'] ?? null;
-
-        $fieldset->add($page);
-
-        $pageURL = $this->modules->get('InputfieldMarkup');
-        $pageURL->label = "Seiten-URL";
-        $pageURL->columnWidth = 50;
-        $pageURL->value = $this->pages->get($page->getInputfield()->value)->httpURL();
-
-
-        $fieldset->add($pageURL);
-
-        $fieldselect = $this->modules->get('InputfieldSelect');
-        $fieldselect->name = 'field';
-        $fieldselect->id = 'field';
-        $fieldselect->label = 'Feld';
-        foreach ($this->fields as $field){
-            if ($field->type instanceof FieldtypeTextarea && $this->pages->get($page->getInputfield()->value)->hasField($field)) {
-                $fieldselect->addOption($field->id, $field->name);
-            }
-        }
-        $fieldselect->value = $endpoints[$thatEndpointKey]['f'] ?? null;
-
-
-        $fieldset->add($fieldselect);
-
-        $submitButton = $this->modules->get('InputfieldButton');
-        $submitButton->name = 'save';
-        $submitButton->id = 'save';
-        $submitButton->type = 'submit';
-        $submitButton->value = 'Speichern';
-
-        $fieldset->add($submitButton);
-
-        $form->add($fieldset);
-        return $form->render();
-    }
-
-    public function ___execute(){
-
-        $table = $this->modules->get('MarkupAdminDataTable');
-        $table->setEncodeEntities(false);
-        $table->headerRow(['Rechtstext (Sprache)', 'Seite', 'Feld', 'Sprache-Ort', 'zuletzt aktualisiert', 'Seitenlink', 'Konfigurieren']);
-
-        foreach ($this->endpoints as $endpoint){
-            //set user language for correct link
-            $this->user->language = $this->languages->getLanguage($endpoint["l"]);
-
-            $table->row([$endpoint["r"] . ' (' .$this->languages->getLanguage($endpoint["l"])->name.')', isset($endpoint["p"]) ? $this->pages->get($endpoint["p"])->title : '',isset($endpoint["f"]) ? $this->fields->get($endpoint["f"])->name : '', $endpoint["lc"] ?? '', isset($endpoint["t"]) ? date('d.m.Y H:i:s', $endpoint["t"]) : 'nicht eingerichtet',isset($endpoint["p"]) ? '<a href="'.$this->pages->get($endpoint["p"])->httpUrl().'" target="_blank">Link</a>' : '','<a href="edit?r='.$endpoint["r"].'&l='.$endpoint["l"].'">Konfigurieren</a>']);
-        }
-
-        return  $table->render();
-    }
-
-    public function checkApi(HookEvent $event): void
+    /** Alle Sprachen als [ID => Name], ohne LanguageSupport nur ein Eintrag */
+    protected function languageNames(): array
     {
-        // get URL
-        $parsed_url = parse_url($_SERVER['REQUEST_URI']);
-        // get path from URL
-        $path = rtrim($parsed_url['path'], '/');
-
-        // if installed in a subdirectory, make $path relative to the ProcessWire directory
-        if ($this->config->urls->root != '/') {
-            $path = substr($path, strlen($this->config->urls->root) - 1);
-        }
-
-        $path = trim($path, '/');
-
-        // exit if path is not the API path
-        if ($path != self::apiPageName) {
-            return;
-        }
-
-        wire('log')->message('itrkapi contacted by ' . $_SERVER['REMOTE_ADDR']);
-
-        // START IT-Recht Code
-
-        // settings
-        $setting_client_id		= 'processwirepost';
-        $setting_client_secret	= 'fsDaz9r23iokJnLfgvcxp97Pq2';
-
-        // include class
-        require_once(__DIR__ . '/' . 'LegalTextInterface.php');
-
-        $event->replace = true;
-
-        // create class instance
-        $LTI = new \ITRechtKanzlei\LegalTextInterface();
-
-        // validate shared secret in legal text transmission
-        $LTI->validate_API_user_pass($setting_client_id, $setting_client_secret);
-
-        // read token from legal text transmission
-        $token = $LTI->get_AUTH_Token();
-
-        // report OK if shop was found / token is valid, or report that the lookup had no valid result
-        if ($token === $this->token){
-            $LTI->send_AUTH_ok();
-        } else {
-            $LTI->send_AUTH_failed();
-            return;
-        }
-
-        // read more values from current legal text (LT) transmission
-        $LT_Language	= $LTI->get_LT_Language();	// ISO 639-1 (lowercase, e.g. 'de' for German / Deutsch)
-        $LT_Country		= $LTI->get_LT_Country();	// ISO 3166-1-alpha-2 (uppercase, e.g. 'DE' for Germany/Deutschland)
-        // legal text (LT) transmission service uses dummy country/Language "XX"
-        // to test login/passwort credentials are correct (exit here as those dummy texts should never be imported)
-        if (strtolower($LT_Language) == 'xx') {
-            $LTI->send_ERROR('Ungültige Sprache', '9');
-        }
-        if (strtolower($LT_Country) == 'xx') {
-            $LTI->send_ERROR('Ungültiges Land', '17');
-        }
-
-        $LT_Title		= $LTI->get_LT_Title();		// can be used e.g. as a title for a CMS page
-        $LT_Text		= $LTI->get_LT_Text();		// the legal text in text form
-        $LT_HTML		= $LTI->get_LT_HTML();		// the legal text in HTML form
-        $LT_Type		= $LTI->get_LT_Type();		// holds the legal text type ('agb','datenschutz','widerruf','impressum')
-
-        $thatEndpointKey = '';
-
-
-        $endpointCount = 0;
-        foreach ($this->endpoints as $key => $endpoint){
-            if ($endpoint['r'] == $LT_Type && $endpoint['lc'] == $LT_Language . '-' .$LT_Country){
-                $thatEndpointKey = $key;
-                $endpointCount++;
-                break;
-            } elseif($endpoint['r'] == $LT_Type && $endpoint['lc'] == self::initKey){
-                $thatEndpointKey = $key;
-                $endpointCount++;
-                break;
-            }
-        }
-        if ($endpointCount == 0){
-            $LTI->send_ERROR('Fehler beim Speichern des Rechtstextes. Endpunkt nicht gefunden.');
-            return;
-        }
-
-        $fieldname = $this->fields->get($this->endpoints[$thatEndpointKey]['f'])->name;
-
-        // Change user language to text language for multi-language textareas
-        $this->user->language = $this->languages->get($this->endpoints[$thatEndpointKey]['l']);
-
-        if ($this->pages->get($this->endpoints[$thatEndpointKey]['p'])->setAndSave($fieldname, $LT_HTML)){
-            wire('log')->message($LT_Type . ' updated');
-            if ($this->pages->get($this->endpoints[$thatEndpointKey]['p'])->$fieldname == $LT_HTML){
-                $endpoints = $this->endpoints;
-                $endpoints[$thatEndpointKey]['t'] = time();
-                $endpoints[$thatEndpointKey]['lc'] = $LT_Language . '-' .$LT_Country;
-                $this->modules->saveConfig($this, 'endpoints', $endpoints);
-                $this->modules->saveConfig($this, 'token', $this->token);
-                $LTI->send_SUCCESS();
-            } else {
-                $LTI->send_ERROR('Fehler beim Speichern des Rechtstextes. Textabgleich fehlgeschlagen.');
-            }
-        } else {
-            $LTI->send_ERROR('Fehler beim Speichern des Rechtstextes. Datenbankerror.');
-        }
+        $languages = $this->wire()->languages;
+        if (!$languages) return array(0 => 'de');
+        $names = array();
+        foreach ($languages as $language) $names[$language->id] = (string) $language->get('title|name');
+        return $names;
     }
 
-    /**
-     * Init method
-     *
-     * This method is called when the module is loaded. We use it to attach hooks.
-     */
-    public function init() {
-        $data = array();
-        if ($this->modules->isInstalled($this)){
-            $data = $this->modules->getModuleConfigData($this);
-        }
+    protected function setUserLanguage($id): void
+    {
+        $languages = $this->wire()->languages;
+        $language = $languages ? $languages->get((int) $id) : null;
+        if ($language && $language->id) $this->wire()->user->setLanguage($language);
+    }
 
-        $defaultData = self::getDefaultData();
+    public function init()
+    {
+        $data = $this->wire()->modules->getModuleConfigData($this);
+        $data = array_merge(self::getDefaultData(), is_array($data) ? $data : array());
 
-        // check current processwire languages
-        foreach($this->languages as $language) {
-            foreach (self::rechtstext_type_values as $rechtstext) {
-                array_push($defaultData['endpoints'],["r" => $rechtstext, "l" =>$language->id]);
+        foreach (array_keys($this->languageNames()) as $id) {
+            foreach (self::rechtstext_type_values as $type) {
+                foreach ($data['endpoints'] as $endpoint) if ($endpoint['r'] === $type && (int) $endpoint['l'] === (int) $id) continue 2;
+                $data['endpoints'][] = array('r' => $type, 'l' => $id);
             }
         }
-
-        if (!isset($data['endpoints'])){
-            $data['endpoints'] = array();
-        }
-
-        // array merge for endpoints
-        foreach ($defaultData['endpoints'] as $ddEndpoint){
-            $endpointCount = 0;
-            foreach ($data['endpoints'] as $endpoint){
-                if ($endpoint['r'] == $ddEndpoint['r'] && $endpoint['l'] == $ddEndpoint['l']){
-                    $endpointCount++;
-                    break;
-                }
-            }
-            if ($endpointCount == 0){
-                array_push($data['endpoints'], $ddEndpoint);
-            }
-        }
-        $this->setArray(array_merge($defaultData, $data));
-
-        if ($this->token == '') {
-            $this->token = self::generateToken();
-            $this->modules->saveConfig($this, 'token', $this->token);
-        }
-
+        $this->setArray($data);
         parent::init();
 
+        if ((string) $this->token === '' && $this->wire()->modules->isInstalled($this)) {
+            $this->token = self::generateToken();
+            $this->wire()->modules->saveConfig($this, 'token', $this->token);
+        }
         $this->addHookBefore('ProcessPageView::pageNotFound', $this, 'checkApi');
     }
 
-    /**
-     * Install
-     *
-     */
-    public function ___install() {
+    /** Übersicht im Backend */
+    public function ___execute()
+    {
+        // Neu eingerichtete Website: Der Token entsteht erst hier, im Installationspaket steht keiner
+        if ((string) $this->token === '') {
+            $this->token = self::generateToken();
+            $this->wire()->modules->saveConfig($this, array('endpoints' => $this->endpoints, 'token' => $this->token));
+        }
+        if ($this->wire()->input->requestMethod('POST') && $this->wire()->input->post('zurueck')) $this->zurueckholen();
+        $names = $this->languageNames();
+        $sanitizer = $this->wire()->sanitizer;
+        $csrf = $this->wire()->session->CSRF->renderInput();
+        $table = $this->wire()->modules->get('MarkupAdminDataTable');
+        $table->setEncodeEntities(false);
+        $table->headerRow(array('Rechtstext', 'Seite', 'Feld', 'Sprache und Land', 'Zuletzt aktualisiert', ''));
 
-        // create the page our module will be assigned to
-        $page = new Page();
-        $page->template = 'admin';
-        $page->name = self::pageName;
-
-        // installs to the admin "Setup" menu ... change as you see fit
-        $page->parent = $this->pages->get($this->config->adminRootPageID)->child('name=setup');
-        $page->process = $this;
-
-        // we will make the page title the same as our module title
-        // but you can make it whatever you want
-        $info = self::getModuleInfo();
-        $page->title = $info['title'];
-
-        // save the page
-        $page->save();
-
-        // tell the user we created this page
-        $this->message("Created Page: {$page->path}");
+        foreach ($this->endpoints as $endpoint) {
+            $page = empty($endpoint['p']) ? null : $this->wire()->pages->get((int) $endpoint['p']);
+            $field = empty($endpoint['f']) ? null : $this->wire()->fields->get((int) $endpoint['f']);
+            $table->row(array(
+                $sanitizer->entities(ucfirst($endpoint['r']) . (count($names) > 1 ? ' (' . ($names[$endpoint['l']] ?? '?') . ')' : '')),
+                $page && $page->id ? '<a href="' . $page->url . '" target="_blank">' . $sanitizer->entities1($page->title) . '</a>' : '',
+                $field ? $sanitizer->entities($field->getLabel()) : '',
+                empty($endpoint['lc']) || $endpoint['lc'] === self::initKey ? '' : $sanitizer->entities($endpoint['lc']),
+                empty($endpoint['t']) ? (empty($endpoint['p']) ? 'nicht eingerichtet' : 'noch nicht übertragen') : date('d.m.Y H:i', $endpoint['t']) . ' Uhr',
+                '<a href="edit?r=' . $endpoint['r'] . '&amp;l=' . (int) $endpoint['l'] . '">Einrichten</a>'
+                    . ($page && $field && ($alt = $this->vorige($page, $field)) ? '<form method="post" action="./" style="margin:.4em 0 0">' . $csrf . '<button class="uk-button uk-button-text" type="submit" name="zurueck" value="' . $page->id . '-' . $field->id
+                    . '">Vorige Fassung zurückholen (ersetzt am ' . date('d.m.Y, H:i', (int) $alt['zeit']) . ' Uhr)</button></form>' : ''),
+            ));
+        }
+        return '<p>Diese Angaben gehören in das Mandantenportal der IT-Recht Kanzlei (Schnittstelle ProcessWire):</p>'
+            . '<p>Adresse der Website: <code>' . $sanitizer->entities($this->hauptadresse()) . '</code><br>'
+            . 'API-Token: <button type="button" class="uk-button uk-button-default uk-button-small" id="itrk-token" data-token="' . $sanitizer->entities($this->token) . '">Token kopieren</button></p>'
+            . "<script>document.getElementById('itrk-token').addEventListener('click',function(){var k=this;navigator.clipboard.writeText(k.dataset.token).then(function(){k.textContent='Kopiert'},function(){k.textContent=k.dataset.token})})</script>"
+            . $table->render();
     }
 
-    /**
-     * Uninstall
-     *
-     */
-    public function ___uninstall() {
+    /** Adresse der Website für das Portal: die Hauptdomain, auch wenn das Backend unter einer Testadresse offen ist */
+    protected function hauptadresse(): string
+    {
+        $modules = $this->wire()->modules;
+        $seo = $modules->isInstalled('SeoMaestro') ? (array) $modules->getConfig('SeoMaestro') : array();
+        return empty($seo['baseUrl']) ? $this->wire()->pages->get(1)->httpUrl : rtrim($seo['baseUrl'], '/') . '/';
+    }
 
-        // find the page we installed, locating it by the process field (which has the module ID)
-        // it would probably be sufficient just to locate by name, but this is just to be extra sure.
-        $moduleID = $this->modules->getModuleID($this);
-        $page = $this->pages->get("template=admin, process=$moduleID, name=" . self::pageName . "|core-upgrade");
+    /** Fassung, die vor der letzten Übertragung auf der Seite stand: ['html' => …, 'zeit' => …] oder null */
+    protected function vorige(Page $page, Field $field): ?array
+    {
+        $alt = $this->wire()->cache->get("itrk-vorige-$page->id-$field->id");
+        return is_array($alt) && !empty($alt['html']) ? $alt : null;
+    }
 
-        if($page->id) {
-            // if we found the page, let the user know and delete it
-            $this->message("Deleting Page: {$page->path}");
-            $page->delete();
+    protected function aufheben(Page $page, Field $field, string $html): void
+    {
+        if (trim($html) !== '') $this->wire()->cache->save("itrk-vorige-$page->id-$field->id", array('html' => $html, 'zeit' => time()), WireCache::expireNever);
+    }
+
+    /** Vorige Fassung zurückholen. Die jetzige wird dabei aufgehoben, ein zweiter Klick tauscht also wieder zurück. */
+    protected function zurueckholen(): void
+    {
+        $this->wire()->session->CSRF->validate();
+        list($pageID, $fieldID) = array_map('intval', explode('-', (string) $this->wire()->input->post('zurueck') . '-0'));
+        foreach ($this->endpoints as $endpoint) {
+            if ((int) ($endpoint['p'] ?? 0) !== $pageID || (int) ($endpoint['f'] ?? 0) !== $fieldID) continue;
+            $page = $this->wire()->pages->get($pageID);
+            $field = $this->wire()->fields->get($fieldID);
+            if (!$page->id || !$field || !($alt = $this->vorige($page, $field))) break;
+            $page->of(false);
+            $this->aufheben($page, $field, (string) $page->getUnformatted($field->name));
+            $page->set($field->name, $alt['html']);
+            $page->save();
+            $this->wire()->log->save('itrkapi', ucfirst($endpoint['r']) . ': vorige Fassung zurückgeholt');
+            $this->message(ucfirst($endpoint['r']) . ': Die vorige Fassung ist wieder auf der Seite.');
+            break;
+        }
+        $this->wire()->session->redirect('./', false);
+    }
+
+    public function ___executeEdit()
+    {
+        $input = $this->wire()->input;
+        $modules = $this->wire()->modules;
+        $pages = $this->wire()->pages;
+        $endpoints = $this->endpoints;
+        $names = $this->languageNames();
+        $key = null;
+        foreach ($endpoints as $k => $endpoint) {
+            if ($endpoint['r'] === $input->get('r') && (int) $endpoint['l'] === (int) $input->get('l')) { $key = $k; break; }
+        }
+        if ($key === null) throw new Wire404Exception();
+        $endpoint = $endpoints[$key];
+        $this->headline(ucfirst($endpoint['r']) . (count($names) > 1 ? ' (' . ($names[$endpoint['l']] ?? '?') . ')' : ''));
+
+        if ($input->post('save')) {
+            $this->wire()->session->CSRF->validate();
+            $endpoint['p'] = (int) $input->post('page');
+            $endpoint['f'] = (int) $input->post('field');
+            $endpoint['lc'] = self::initKey;
+            $endpoints[$key] = $endpoint;
+            $this->endpoints = $endpoints;
+            $modules->saveConfig($this, array('endpoints' => $endpoints, 'token' => $this->token));
+            $this->message('Einstellungen gespeichert');
         }
 
-        wireRmdir($this->tempPath, true);
+        $form = $modules->get('InputfieldForm');
+        $form->attr('action', 'edit?r=' . $endpoint['r'] . '&l=' . (int) $endpoint['l']);
+
+        $f = $modules->get('InputfieldPageListSelect');
+        $f->attr('name', 'page');
+        $f->label = 'Seite';
+        $f->parent_id = 1;
+        $f->val($endpoint['p'] ?? 0);
+        $form->add($f);
+
+        $page = $pages->get((int) ($endpoint['p'] ?? 0));
+        $f = $modules->get('InputfieldSelect');
+        $f->attr('name', 'field');
+        $f->label = 'Feld';
+        $f->description = $page->id ? '' : 'Bitte zuerst die Seite speichern, danach das Feld wählen.';
+        if ($page->id) foreach ($page->template->fieldgroup as $field) {
+            if ($field->type instanceof FieldtypeTextarea) $f->addOption($field->id, $field->getLabel());
+        }
+        $f->val($endpoint['f'] ?? '');
+        $form->add($f);
+
+        $f = $modules->get('InputfieldSubmit');
+        $f->attr('name', 'save');
+        $f->val('Speichern');
+        $form->add($f);
+        return $form->render();
     }
 
+    /** Übertragung der IT-Recht Kanzlei: POST auf /itrkapi */
+    public function checkApi(HookEvent $event): void
+    {
+        $config = $this->wire()->config;
+        $path = (string) parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_PATH);
+        if ($config->urls->root !== '/' && strpos($path, $config->urls->root) === 0) $path = substr($path, strlen($config->urls->root) - 1);
+        if (trim($path, '/') !== self::apiPageName) return;
+
+        $event->replace = true;
+        $log = $this->wire()->log;
+
+        // Kennung der ProcessWire-Schnittstelle, bei der IT-Recht Kanzlei für alle gleich. Geheim ist der Token.
+        $setting_client_id = 'processwirepost';
+        $setting_client_secret = 'fsDaz9r23iokJnLfgvcxp97Pq2';
+
+        require_once(__DIR__ . '/LegalTextInterface.php');
+        $LTI = new \ITRechtKanzlei\LegalTextInterface();
+        $LTI->validate_API_user_pass($setting_client_id, $setting_client_secret);
+
+        $token = (string) $this->token;
+        if ($token === '' || !hash_equals($token, (string) $LTI->get_AUTH_Token())) {
+            $log->save('itrkapi', 'Übertragung abgelehnt: Token stimmt nicht');
+            $LTI->send_AUTH_failed();
+            return;
+        }
+        $LTI->send_AUTH_ok();
+
+        $language = $LTI->get_LT_Language();
+        $country = $LTI->get_LT_Country();
+        // Die IT-Recht Kanzlei prüft die Verbindung mit einem Mustertext in der Sprache "XX", der nie gespeichert werden darf
+        if (strtolower($language) === 'xx') { $LTI->send_ERROR('Ungültige Sprache', '9'); return; }
+        if (strtolower($country) === 'xx') { $LTI->send_ERROR('Ungültiges Land', '17'); return; }
+
+        $type = $LTI->get_LT_Type();
+        $html = $LTI->get_LT_HTML();
+        $code = $language . '-' . $country;
+        // Der Text landet unverändert auf der Website: aktive Inhalte nimmt die Schnittstelle deshalb nicht an
+        if (preg_match('~<\s*(script|iframe|object|embed|form|meta|link|base)\b|<[^>]*\son\w+\s*=|javascript:~i', $html)) {
+            $log->save('itrkapi', ucfirst($type) . ' (' . $code . ') abgelehnt: enthält aktive Inhalte');
+            $LTI->send_ERROR('Der Rechtstext enthält nicht erlaubte Inhalte.', '6');
+            return;
+        }
+        $endpoints = $this->endpoints;
+        $key = null;
+        foreach (array($code, self::initKey) as $lc) {
+            foreach ($endpoints as $k => $endpoint) {
+                if ($endpoint['r'] === $type && ($endpoint['lc'] ?? '') === $lc && !empty($endpoint['p']) && !empty($endpoint['f'])) { $key = $k; break 2; }
+            }
+        }
+        if ($key === null) { $LTI->send_ERROR('Fehler beim Speichern des Rechtstextes. Endpunkt nicht gefunden.'); return; }
+
+        $page = $this->wire()->pages->get((int) $endpoints[$key]['p']);
+        $field = $this->wire()->fields->get((int) $endpoints[$key]['f']);
+        if (!$page->id || !$field || !$page->hasField($field)) { $LTI->send_ERROR('Fehler beim Speichern des Rechtstextes. Seite oder Feld fehlt.'); return; }
+
+        $this->setUserLanguage($endpoints[$key]['l']);
+        $page->of(false);
+        $bisher = (string) $page->getUnformatted($field->name);
+        if ($bisher !== $html) $this->aufheben($page, $field, $bisher);
+        $page->set($field->name, $html);
+        if (!$page->save($field->name)) { $LTI->send_ERROR('Fehler beim Speichern des Rechtstextes. Datenbankerror.'); return; }
+        $page->save(); // Änderungsdatum für die Sitemap
+
+        $endpoints[$key]['t'] = time();
+        $endpoints[$key]['lc'] = $code;
+        $this->wire()->modules->saveConfig($this, array('endpoints' => $endpoints, 'token' => $token));
+        $log->save('itrkapi', ucfirst($type) . ' (' . $code . ') übernommen');
+        $LTI->send_SUCCESS();
+    }
+
+    public function ___install()
+    {
+        $this->installPage(self::pageName, 'setup', 'Rechtstexte');
+    }
+
+    public function ___uninstall()
+    {
+        $this->uninstallPage();
+    }
 }
