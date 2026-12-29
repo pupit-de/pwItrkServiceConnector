@@ -1,6 +1,10 @@
 Changelog
 =========
 
+0.4.1 (2026-12-29)
+------------------
+- Fix: after updating from 0.3 on a site with LanguageSupport, the kept previous version is still offered
+
 0.4.0 (2026-12-29)
 ------------------
 - Replaces the bundled `LegalTextInterface.php` 1.0.6 from 2020 with the official SDK 1.4.0 of IT-Recht Kanzlei (folder `sdk/`)
