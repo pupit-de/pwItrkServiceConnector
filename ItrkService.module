@@ -1,31 +1,36 @@
 <?php namespace ProcessWire;
+
+use ITRechtKanzlei\LegalText\Sdk\LTI;
+use ITRechtKanzlei\LegalText\Sdk\LTIError;
+use ITRechtKanzlei\LegalText\Sdk\LTIPushData;
+
 /**
  * ItrkService
  *
  * Nimmt Rechtstexte der IT-Recht Kanzlei entgegen (Schnittstelle unter /itrkapi) und schreibt sie in die eingestellten Seiten.
+ * Anfrage, Anmeldung und HTML prüft das offizielle SDK der Kanzlei im Ordner sdk/. Änderungen stehen in CHANGELOG.md.
  *
  * By .pupit GmbH (https://www.pupit.de)
- *
- * 0.2.0 (29.12.2026): Schlüssel aus random_bytes, Vergleich mit hash_equals, keine IP-Adressen mehr im Protokoll,
- * läuft auch ohne LanguageSupport, prüft Seite und Feld vor dem Speichern, speichert unformatiert.
- * 0.3.0 (29.12.2026): hebt vor jeder Übertragung die vorige Fassung auf und kann sie zurückholen, lehnt Texte mit Skripten ab,
- * zeigt den Token nicht mehr an, sondern nur einen Knopf zum Kopieren. 0.3.1: nennt immer die Hauptdomain aus SeoMaestro.
  */
 
 class ItrkService extends Process
 {
+    const version = '0.4.0';
     const pageName = 'itrkservice';
     const apiPageName = 'itrkapi';
+    const logName = 'itrkapi';
     const rechtstext_type_values = array('agb', 'datenschutz', 'widerruf', 'impressum');
+    /** Steht in 'lc', solange für die Einstellung noch kein Text angekommen ist, danach zum Beispiel "de-DE" */
     const initKey = 'x';
 
     public static function getModuleInfo()
     {
         return array(
             'title' => 'IT-Recht Kanzlei: Rechtstexte',
-            'version' => '0.3.1',
+            'version' => self::version,
             'summary' => 'Übernimmt Rechtstexte (Impressum, Datenschutz …) automatisch von der IT-Recht Kanzlei.',
             'author' => '.pupit GmbH',
+            'href' => 'https://github.com/pupit-de/pwItrkServiceConnector',
             'icon' => 'balance-scale',
             'autoload' => true,
             'singular' => true,
@@ -43,82 +48,290 @@ class ItrkService extends Process
         return array('token' => '', 'endpoints' => array());
     }
 
+    public function init()
+    {
+        $data = $this->wire()->modules->getModuleConfigData($this);
+        $data = array_merge(self::getDefaultData(), is_array($data) ? $data : array());
+        $data['endpoints'] = $this->ergaenzen((array) $data['endpoints']);
+        $this->setArray($data);
+        parent::init();
+        $this->addHookBefore('ProcessPageView::pageNotFound', $this, 'checkApi');
+    }
+
+    /* ---------------------------------------------------------------- Einstellungen und Sprachen */
+
+    /**
+     * Je Rechtstext und Sprache genau eine Einstellung:
+     * r Art des Textes, l Sprache in ProcessWire (0 ohne LanguageSupport), p Seite, f Feld, s Sprache des Textes ("de"),
+     * lc zuletzt übertragene Sprache und Land ("de-DE"), t Zeitpunkt der letzten Übertragung
+     */
+    protected function ergaenzen(array $gespeichert): array
+    {
+        $languages = $this->wire()->languages;
+        $standard = $languages ? (int) $languages->getDefault()->id : 0;
+        $vorhanden = array();
+        foreach ($gespeichert as $endpoint) {
+            // Vor der Einrichtung mehrerer Sprachen gespeichert: gehört zur Standardsprache
+            $endpoint['l'] = (int) ($endpoint['l'] ?? 0) ?: $standard;
+            $vorhanden += array($endpoint['r'] . '-' . $endpoint['l'] => $endpoint);
+        }
+        $endpoints = array();
+        foreach (array_keys($this->languageNames()) as $id) {
+            foreach (self::rechtstext_type_values as $type) $endpoints[] = $vorhanden["$type-$id"] ?? array('r' => $type, 'l' => $id);
+        }
+        return $endpoints;
+    }
+
+    protected function speichern(array $endpoints, string $token): void
+    {
+        $this->endpoints = $endpoints;
+        $this->token = $token;
+        $this->wire()->modules->saveConfig($this, array('endpoints' => $endpoints, 'token' => $token));
+    }
+
+    protected function neuerToken(): void
+    {
+        $this->speichern((array) $this->endpoints, self::generateToken());
+    }
+
     /** Alle Sprachen als [ID => Name], ohne LanguageSupport nur ein Eintrag */
     protected function languageNames(): array
     {
         $languages = $this->wire()->languages;
         if (!$languages) return array(0 => 'de');
         $names = array();
-        foreach ($languages as $language) $names[$language->id] = (string) $language->get('title|name');
+        foreach ($languages as $language) $names[(int) $language->id] = (string) $language->get('title|name');
         return $names;
     }
 
-    protected function setUserLanguage($id): void
+    protected function titel(array $endpoint): string
     {
+        $names = $this->languageNames();
+        $titel = $endpoint['r'] === 'agb' ? 'AGB' : ucfirst($endpoint['r']);
+        return count($names) > 1 ? $titel . ' (' . ($names[$endpoint['l']] ?? '?') . ')' : $titel;
+    }
+
+    /** Schlüssel der Einstellung in $this->endpoints oder null */
+    protected function endpointKey(string $type, int $language): ?int
+    {
+        foreach ($this->endpoints as $key => $endpoint) {
+            if ($endpoint['r'] === $type && (int) $endpoint['l'] === $language) return $key;
+        }
+        return null;
+    }
+
+    /** Eingestellte Seite und Feld, beide null, wenn etwas davon fehlt oder nicht zusammenpasst */
+    protected function ziel(array $endpoint): array
+    {
+        $page = $this->wire()->pages->get((int) ($endpoint['p'] ?? 0));
+        $field = empty($endpoint['f']) ? null : $this->wire()->fields->get((int) $endpoint['f']);
+        return $page->id && $field && $field->type instanceof FieldtypeTextarea && $page->hasField($field) ? array($page, $field) : array(null, null);
+    }
+
+    /* ---------------------------------------------------------------- Texte lesen, schreiben und zurückholen */
+
+    /** Inhalt des Feldes in der Sprache der Einstellung */
+    protected function lesen(Page $page, Field $field, int $language): string
+    {
+        $value = $page->getUnformatted($field->name);
+        return (string) ($value instanceof LanguagesValueInterface ? $value->getLanguageValue($language) : $value);
+    }
+
+    /** Hebt die bisherige Fassung auf und speichert die neue. Lässt sich die alte nicht sichern, bleibt sie stehen. */
+    protected function ersetzen(Page $page, Field $field, int $language, string $html): void
+    {
+        $page->of(false);
+        $bisher = $this->lesen($page, $field, $language);
+        if ($bisher === $html) return;
+        if (trim($bisher) !== '' && !$this->wire()->cache->save($this->cacheName($page, $field, $language), array('html' => $bisher, 'zeit' => time()), WireCache::expireNever)) {
+            throw new WireException('Die bisherige Fassung ließ sich nicht sichern, der Text wurde nicht ersetzt.');
+        }
+        $value = $page->getUnformatted($field->name);
+        if ($value instanceof LanguagesValueInterface) $page->setLanguageValue($language, $field->name, $html);
+        else $page->set($field->name, $html);
+        if (!$page->save()) throw new WireException('Der Text ließ sich nicht speichern.');
+    }
+
+    protected function cacheName(Page $page, Field $field, int $language): string
+    {
+        return "itrk-vorige-$page->id-$field->id" . ($language ? "-$language" : '');
+    }
+
+    /** Fassung, die vor der letzten Änderung auf der Seite stand: ['html' => …, 'zeit' => …] oder null */
+    protected function vorige(Page $page, Field $field, int $language): ?array
+    {
+        $alt = $this->wire()->cache->get($this->cacheName($page, $field, $language));
+        return is_array($alt) && !empty($alt['html']) ? $alt : null;
+    }
+
+    /** Vorige Fassung zurückholen. Die jetzige wird dabei aufgehoben, ein zweiter Klick tauscht also wieder zurück. */
+    protected function zurueckholen(string $auswahl): void
+    {
+        list($type, $language) = explode('-', $auswahl . '-0');
+        $key = $this->endpointKey($type, (int) $language);
+        if ($key === null) return;
+        $endpoint = $this->endpoints[$key];
+        list($page, $field) = $this->ziel($endpoint);
+        $alt = $page ? $this->vorige($page, $field, $endpoint['l']) : null;
+        if (!$alt) {
+            $this->error($this->titel($endpoint) . ': Es gibt keine vorige Fassung.');
+            return;
+        }
+        $this->ersetzen($page, $field, $endpoint['l'], $alt['html']);
+        $this->protokoll($this->titel($endpoint) . ': vorige Fassung zurückgeholt');
+        $this->message($this->titel($endpoint) . ': Die vorige Fassung ist wieder auf der Seite.');
+    }
+
+    protected function protokoll(string $text): void
+    {
+        $this->wire()->log->save(self::logName, $text);
+    }
+
+    /* ---------------------------------------------------------------- Schnittstelle /itrkapi */
+
+    /** Beantwortet Aufrufe von /itrkapi, alle anderen Adressen behandelt ProcessWire weiter als „nicht gefunden“ */
+    public function checkApi(HookEvent $event): void
+    {
+        $root = $this->wire()->config->urls->root;
+        $path = (string) parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_PATH);
+        if ($root !== '/' && strpos($path, $root) === 0) $path = substr($path, strlen($root) - 1);
+        if (trim($path, '/') !== self::apiPageName) return;
+
+        require_once(__DIR__ . '/sdk/require_all.php');
+        require_once(__DIR__ . '/ItrkServiceHandler.php');
+
+        $lti = new LTI(new ItrkServiceHandler($this), $this->wire()->config->version, self::version);
+        $lti->setErrorCallback(function (\Throwable $e) {
+            // Anfragen ohne Daten kommen von Suchrobotern, die Prüfung der Verbindung ist kein Fehler
+            if (in_array($e->getCode(), array(LTIError::PARSING_ERROR, LTIError::VALID_AUTH_TOKEN), true)) return;
+            $this->protokoll('Abgelehnt: ' . $e->getMessage());
+        });
+
+        // Die Kanzlei schickt das XML je nach Schnittstelle als Formularfeld "xml" oder als Inhalt der Anfrage
+        $xml = isset($_POST['xml']) && is_string($_POST['xml']) ? $_POST['xml'] : (string) file_get_contents('php://input');
+        header('Content-Type: application/xml; charset=utf-8');
+        header('Cache-Control: no-store');
+        // Als Rückgabe statt mit exit(), damit ProcessWire und Seitencaches ihre Arbeit nach dem Speichern abschließen
+        $event->replace = true;
+        $event->return = (string) $lti->handleRequest($xml);
+    }
+
+    /**
+     * Speichert einen übertragenen Rechtstext und liefert die Adresse der Seite. Aufruf nur über ItrkServiceHandler.
+     *
+     * @throws LTIError mit dem Fehlercode, den das Portal der Kanzlei versteht
+     */
+    public function uebernehmen(LTIPushData $data): string
+    {
+        $code = $data->getLanguageIso639_1() . '-' . $data->getCountry();
+        $key = $this->passenderEndpoint($data->getType(), $data->getLanguageIso639_1(), $code);
+        $endpoint = $this->endpoints[$key];
+        $name = $this->titel($endpoint) . ' [' . $code . ']';
+
+        list($page, $field) = $this->ziel($endpoint);
+        if (!$page) throw new LTIError("$name: Die eingestellte Seite oder ihr Textfeld gibt es nicht mehr.", LTIError::CONFIGURATION_DOCUMENT_NOT_FOUND);
+
+        try {
+            // Zeilenenden wie beim Speichern in ProcessWire, sonst gälte derselbe Text jedes Mal als neu
+            $this->ersetzen($page, $field, $endpoint['l'], str_replace(array("\r\n", "\r"), "\n", $data->getTextHtml()));
+        } catch (\Throwable $e) {
+            throw new LTIError("$name: " . $e->getMessage(), LTIError::SAVE_DOCUMENT_ERROR);
+        }
+
+        $endpoints = $this->endpoints;
+        $endpoints[$key]['t'] = time();
+        $endpoints[$key]['lc'] = $code;
+        $this->speichern($endpoints, $this->token);
+        $this->protokoll("$name übernommen");
+
         $languages = $this->wire()->languages;
-        $language = $languages ? $languages->get((int) $id) : null;
-        if ($language && $language->id) $this->wire()->user->setLanguage($language);
+        return $page->url(array('http' => true) + ($languages ? array('language' => $languages->get($endpoint['l'])) : array()));
     }
 
-    public function init()
+    /**
+     * Sucht die Einstellung für einen Text. Im Zweifel wird abgelehnt: Ein Text in der falschen Sprache
+     * oder für ein anderes Land darf keinen anderen überschreiben.
+     */
+    protected function passenderEndpoint(string $type, string $sprache, string $code): int
     {
-        $data = $this->wire()->modules->getModuleConfigData($this);
-        $data = array_merge(self::getDefaultData(), is_array($data) ? $data : array());
-
-        foreach (array_keys($this->languageNames()) as $id) {
-            foreach (self::rechtstext_type_values as $type) {
-                foreach ($data['endpoints'] as $endpoint) if ($endpoint['r'] === $type && (int) $endpoint['l'] === (int) $id) continue 2;
-                $data['endpoints'][] = array('r' => $type, 'l' => $id);
-            }
+        $eingerichtet = array_filter($this->endpoints, function ($endpoint) use ($type) {
+            return $endpoint['r'] === $type && !empty($endpoint['p']) && !empty($endpoint['f']);
+        });
+        if (!$eingerichtet) {
+            throw new LTIError("Für diesen Rechtstext ($type) ist auf der Website noch keine Seite eingestellt.", LTIError::CONFIGURATION_INCOMPLETE);
         }
-        $this->setArray($data);
-        parent::init();
-
-        if ((string) $this->token === '' && $this->wire()->modules->isInstalled($this)) {
-            $this->token = self::generateToken();
-            $this->wire()->modules->saveConfig($this, 'token', $this->token);
+        $offen = array();
+        foreach ($eingerichtet as $key => $endpoint) {
+            if (($endpoint['lc'] ?? '') === $code) return $key;
+            if (!in_array($endpoint['lc'] ?? '', array('', self::initKey), true)) continue;
+            if (empty($endpoint['s']) || $endpoint['s'] === $sprache) $offen[$key] = $endpoint['s'] ?? '';
         }
-        $this->addHookBefore('ProcessPageView::pageNotFound', $this, 'checkApi');
+        $genau = array_keys($offen, $sprache, true);
+        if ($genau) return $genau[0];
+        if (count($offen) === 1 && count($eingerichtet) === 1) return key($offen);
+        if ($offen) {
+            throw new LTIError("Mehrere Sprachen sind eingerichtet. Bitte auf der Website unter Rechtstexte die Sprache des Textes ($sprache) festlegen.", LTIError::CONFIGURATION_INCOMPLETE);
+        }
+        throw new LTIError("Für $code ist auf der Website keine Seite eingestellt.", LTIError::CONFIGURATION_LANGUAGE_NOT_SUPPORTED);
     }
 
-    /** Übersicht im Backend */
+    /* ---------------------------------------------------------------- Verwaltung > Rechtstexte */
+
     public function ___execute()
     {
-        // Neu eingerichtete Website: Der Token entsteht erst hier, im Installationspaket steht keiner
-        if ((string) $this->token === '') {
-            $this->token = self::generateToken();
-            $this->wire()->modules->saveConfig($this, array('endpoints' => $this->endpoints, 'token' => $this->token));
+        $input = $this->wire()->input;
+        // Aus einem Installationspaket eingerichtete Website: Dort steht mit Absicht kein Token
+        if ((string) $this->token === '') $this->neuerToken();
+        if ($input->requestMethod('POST')) {
+            $this->wire()->session->CSRF->validate();
+            if ($input->post('zurueck')) {
+                $this->zurueckholen((string) $input->post('zurueck'));
+            } else if ($input->post('neuertoken')) {
+                $this->neuerToken();
+                $this->protokoll('Neuer Token erzeugt');
+                $this->warning('Der alte Token gilt nicht mehr. Bitte den neuen jetzt in das Mandantenportal übertragen, bis dahin kommen keine Rechtstexte an.');
+            }
+            $this->wire()->session->redirect('./', false);
         }
-        if ($this->wire()->input->requestMethod('POST') && $this->wire()->input->post('zurueck')) $this->zurueckholen();
-        $names = $this->languageNames();
+
         $sanitizer = $this->wire()->sanitizer;
         $csrf = $this->wire()->session->CSRF->renderInput();
+        /** @var MarkupAdminDataTable $table */
         $table = $this->wire()->modules->get('MarkupAdminDataTable');
         $table->setEncodeEntities(false);
-        $table->headerRow(array('Rechtstext', 'Seite', 'Feld', 'Sprache und Land', 'Zuletzt aktualisiert', ''));
+        $table->headerRow(array('Rechtstext', 'Seite', 'Feld', 'Sprache und Land', 'Zuletzt übertragen', ''));
 
         foreach ($this->endpoints as $endpoint) {
-            $page = empty($endpoint['p']) ? null : $this->wire()->pages->get((int) $endpoint['p']);
-            $field = empty($endpoint['f']) ? null : $this->wire()->fields->get((int) $endpoint['f']);
+            list($page, $field) = $this->ziel($endpoint);
+            $alt = $page ? $this->vorige($page, $field, $endpoint['l']) : null;
+            $stand = empty($endpoint['p']) ? 'nicht eingerichtet' : ($page ? 'noch nicht übertragen' : 'Seite oder Feld fehlt');
+            if ($page && !empty($endpoint['t'])) $stand = date('d.m.Y, H:i', $endpoint['t']) . ' Uhr';
             $table->row(array(
-                $sanitizer->entities(ucfirst($endpoint['r']) . (count($names) > 1 ? ' (' . ($names[$endpoint['l']] ?? '?') . ')' : '')),
-                $page && $page->id ? '<a href="' . $page->url . '" target="_blank">' . $sanitizer->entities1($page->title) . '</a>' : '',
-                $field ? $sanitizer->entities($field->getLabel()) : '',
-                empty($endpoint['lc']) || $endpoint['lc'] === self::initKey ? '' : $sanitizer->entities($endpoint['lc']),
-                empty($endpoint['t']) ? (empty($endpoint['p']) ? 'nicht eingerichtet' : 'noch nicht übertragen') : date('d.m.Y H:i', $endpoint['t']) . ' Uhr',
-                '<a href="edit?r=' . $endpoint['r'] . '&amp;l=' . (int) $endpoint['l'] . '">Einrichten</a>'
-                    . ($page && $field && ($alt = $this->vorige($page, $field)) ? '<form method="post" action="./" style="margin:.4em 0 0">' . $csrf . '<button class="uk-button uk-button-text" type="submit" name="zurueck" value="' . $page->id . '-' . $field->id
+                $sanitizer->entities($this->titel($endpoint)),
+                $page ? '<a href="' . $sanitizer->entities($page->url) . '" target="_blank">' . $sanitizer->entities1($page->get('title|name')) . '</a>' : '',
+                $field ? $sanitizer->entities1($field->getLabel()) : '',
+                in_array($endpoint['lc'] ?? '', array('', self::initKey), true) ? '' : $sanitizer->entities($endpoint['lc']),
+                $stand,
+                '<a href="edit?r=' . $endpoint['r'] . '&amp;l=' . $endpoint['l'] . '">Einrichten</a>'
+                    . ($alt ? '<form method="post" action="./" style="margin:.4em 0 0">' . $csrf . '<button class="uk-button uk-button-text" style="text-transform:none;text-align:left" type="submit" name="zurueck" value="' . $endpoint['r'] . '-' . $endpoint['l']
                     . '">Vorige Fassung zurückholen (ersetzt am ' . date('d.m.Y, H:i', (int) $alt['zeit']) . ' Uhr)</button></form>' : ''),
             ));
         }
+
         return '<p>Diese Angaben gehören in das Mandantenportal der IT-Recht Kanzlei (Schnittstelle ProcessWire):</p>'
-            . '<p>Adresse der Website: <code>' . $sanitizer->entities($this->hauptadresse()) . '</code><br>'
-            . 'API-Token: <button type="button" class="uk-button uk-button-default uk-button-small" id="itrk-token" data-token="' . $sanitizer->entities($this->token) . '">Token kopieren</button></p>'
-            . "<script>document.getElementById('itrk-token').addEventListener('click',function(){var k=this;navigator.clipboard.writeText(k.dataset.token).then(function(){k.textContent='Kopiert'},function(){k.textContent=k.dataset.token})})</script>"
+            . '<p>Adresse der Website: <code>' . $sanitizer->entities($this->hauptadresse()) . '</code></p>'
+            . '<form method="post" action="./" id="itrk-token-form" style="margin-bottom:1em">' . $csrf . 'API-Token: '
+            . '<button type="button" class="uk-button uk-button-default uk-button-small" style="text-transform:none" id="itrk-token" data-token="' . $sanitizer->entities($this->token) . '">Token kopieren</button> '
+            . '<button type="submit" class="uk-button uk-button-text" style="text-transform:none" name="neuertoken" value="1">Neuen Token erzeugen</button></form>'
+            . "<script>(function(){var k=document.getElementById('itrk-token');"
+            . "k.addEventListener('click',function(){var zeigen=function(){k.textContent=k.dataset.token};if(!navigator.clipboard)return zeigen();"
+            . "navigator.clipboard.writeText(k.dataset.token).then(function(){k.textContent='Kopiert'},zeigen)});"
+            . "document.getElementById('itrk-token-form').addEventListener('submit',function(e){"
+            . "if(!confirm('Neuen Token erzeugen? Der alte gilt dann sofort nicht mehr und muss im Mandantenportal ersetzt werden.'))e.preventDefault()})})()</script>"
             . $table->render();
     }
 
-    /** Adresse der Website für das Portal: die Hauptdomain, auch wenn das Backend unter einer Testadresse offen ist */
+    /** Adresse der Website für das Portal: die Hauptdomain aus SeoMaestro, auch wenn das Backend unter einer Testadresse offen ist */
     protected function hauptadresse(): string
     {
         $modules = $this->wire()->modules;
@@ -126,67 +339,24 @@ class ItrkService extends Process
         return empty($seo['baseUrl']) ? $this->wire()->pages->get(1)->httpUrl : rtrim($seo['baseUrl'], '/') . '/';
     }
 
-    /** Fassung, die vor der letzten Übertragung auf der Seite stand: ['html' => …, 'zeit' => …] oder null */
-    protected function vorige(Page $page, Field $field): ?array
-    {
-        $alt = $this->wire()->cache->get("itrk-vorige-$page->id-$field->id");
-        return is_array($alt) && !empty($alt['html']) ? $alt : null;
-    }
-
-    protected function aufheben(Page $page, Field $field, string $html): void
-    {
-        if (trim($html) !== '') $this->wire()->cache->save("itrk-vorige-$page->id-$field->id", array('html' => $html, 'zeit' => time()), WireCache::expireNever);
-    }
-
-    /** Vorige Fassung zurückholen. Die jetzige wird dabei aufgehoben, ein zweiter Klick tauscht also wieder zurück. */
-    protected function zurueckholen(): void
-    {
-        $this->wire()->session->CSRF->validate();
-        list($pageID, $fieldID) = array_map('intval', explode('-', (string) $this->wire()->input->post('zurueck') . '-0'));
-        foreach ($this->endpoints as $endpoint) {
-            if ((int) ($endpoint['p'] ?? 0) !== $pageID || (int) ($endpoint['f'] ?? 0) !== $fieldID) continue;
-            $page = $this->wire()->pages->get($pageID);
-            $field = $this->wire()->fields->get($fieldID);
-            if (!$page->id || !$field || !($alt = $this->vorige($page, $field))) break;
-            $page->of(false);
-            $this->aufheben($page, $field, (string) $page->getUnformatted($field->name));
-            $page->set($field->name, $alt['html']);
-            $page->save();
-            $this->wire()->log->save('itrkapi', ucfirst($endpoint['r']) . ': vorige Fassung zurückgeholt');
-            $this->message(ucfirst($endpoint['r']) . ': Die vorige Fassung ist wieder auf der Seite.');
-            break;
-        }
-        $this->wire()->session->redirect('./', false);
-    }
-
     public function ___executeEdit()
     {
         $input = $this->wire()->input;
         $modules = $this->wire()->modules;
-        $pages = $this->wire()->pages;
-        $endpoints = $this->endpoints;
-        $names = $this->languageNames();
-        $key = null;
-        foreach ($endpoints as $k => $endpoint) {
-            if ($endpoint['r'] === $input->get('r') && (int) $endpoint['l'] === (int) $input->get('l')) { $key = $k; break; }
-        }
+        $key = $this->endpointKey((string) $input->get('r'), (int) $input->get('l'));
         if ($key === null) throw new Wire404Exception();
-        $endpoint = $endpoints[$key];
-        $this->headline(ucfirst($endpoint['r']) . (count($names) > 1 ? ' (' . ($names[$endpoint['l']] ?? '?') . ')' : ''));
+        $mehrsprachig = count($this->languageNames()) > 1;
 
         if ($input->post('save')) {
             $this->wire()->session->CSRF->validate();
-            $endpoint['p'] = (int) $input->post('page');
-            $endpoint['f'] = (int) $input->post('field');
-            $endpoint['lc'] = self::initKey;
-            $endpoints[$key] = $endpoint;
-            $this->endpoints = $endpoints;
-            $modules->saveConfig($this, array('endpoints' => $endpoints, 'token' => $this->token));
-            $this->message('Einstellungen gespeichert');
+            $this->einrichten($key, (int) $input->post('page'), (int) $input->post('field'), $mehrsprachig ? (string) $input->post('sprache') : '');
         }
+        $endpoint = $this->endpoints[$key];
+        $this->headline($this->titel($endpoint));
 
+        /** @var InputfieldForm $form */
         $form = $modules->get('InputfieldForm');
-        $form->attr('action', 'edit?r=' . $endpoint['r'] . '&l=' . (int) $endpoint['l']);
+        $form->attr('action', 'edit?r=' . $endpoint['r'] . '&l=' . $endpoint['l']);
 
         $f = $modules->get('InputfieldPageListSelect');
         $f->attr('name', 'page');
@@ -195,16 +365,27 @@ class ItrkService extends Process
         $f->val($endpoint['p'] ?? 0);
         $form->add($f);
 
-        $page = $pages->get((int) ($endpoint['p'] ?? 0));
+        $page = $this->wire()->pages->get((int) ($endpoint['p'] ?? 0));
         $f = $modules->get('InputfieldSelect');
         $f->attr('name', 'field');
         $f->label = 'Feld';
-        $f->description = $page->id ? '' : 'Bitte zuerst die Seite speichern, danach das Feld wählen.';
+        $f->description = $page->id ? 'Der übertragene Text ersetzt den ganzen Inhalt dieses Feldes.' : 'Bitte zuerst die Seite speichern, danach das Feld wählen.';
         if ($page->id) foreach ($page->template->fieldgroup as $field) {
             if ($field->type instanceof FieldtypeTextarea) $f->addOption($field->id, $field->getLabel());
         }
         $f->val($endpoint['f'] ?? '');
         $form->add($f);
+
+        if ($mehrsprachig) {
+            $f = $modules->get('InputfieldText');
+            $f->attr('name', 'sprache');
+            $f->attr('maxlength', 2);
+            $f->attr('size', 2);
+            $f->label = 'Sprache des Rechtstextes';
+            $f->description = 'Zwei Kleinbuchstaben, zum Beispiel de oder en. Nur Texte in dieser Sprache kommen in das Feld.';
+            $f->val($endpoint['s'] ?? $this->vermuteteSprache((int) $endpoint['l']));
+            $form->add($f);
+        }
 
         $f = $modules->get('InputfieldSubmit');
         $f->attr('name', 'save');
@@ -213,83 +394,52 @@ class ItrkService extends Process
         return $form->render();
     }
 
-    /** Übertragung der IT-Recht Kanzlei: POST auf /itrkapi */
-    public function checkApi(HookEvent $event): void
+    /** Eingaben aus ___executeEdit() prüfen und speichern. Der nächste passende Text gilt danach wieder als der erste. */
+    protected function einrichten(int $key, int $pageID, int $fieldID, string $sprache): void
     {
-        $config = $this->wire()->config;
-        $path = (string) parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_PATH);
-        if ($config->urls->root !== '/' && strpos($path, $config->urls->root) === 0) $path = substr($path, strlen($config->urls->root) - 1);
-        if (trim($path, '/') !== self::apiPageName) return;
-
-        $event->replace = true;
-        $log = $this->wire()->log;
-
-        // Kennung der ProcessWire-Schnittstelle, bei der IT-Recht Kanzlei für alle gleich. Geheim ist der Token.
-        $setting_client_id = 'processwirepost';
-        $setting_client_secret = 'fsDaz9r23iokJnLfgvcxp97Pq2';
-
-        require_once(__DIR__ . '/LegalTextInterface.php');
-        $LTI = new \ITRechtKanzlei\LegalTextInterface();
-        $LTI->validate_API_user_pass($setting_client_id, $setting_client_secret);
-
-        $token = (string) $this->token;
-        if ($token === '' || !hash_equals($token, (string) $LTI->get_AUTH_Token())) {
-            $log->save('itrkapi', 'Übertragung abgelehnt: Token stimmt nicht');
-            $LTI->send_AUTH_failed();
-            return;
-        }
-        $LTI->send_AUTH_ok();
-
-        $language = $LTI->get_LT_Language();
-        $country = $LTI->get_LT_Country();
-        // Die IT-Recht Kanzlei prüft die Verbindung mit einem Mustertext in der Sprache "XX", der nie gespeichert werden darf
-        if (strtolower($language) === 'xx') { $LTI->send_ERROR('Ungültige Sprache', '9'); return; }
-        if (strtolower($country) === 'xx') { $LTI->send_ERROR('Ungültiges Land', '17'); return; }
-
-        $type = $LTI->get_LT_Type();
-        $html = $LTI->get_LT_HTML();
-        $code = $language . '-' . $country;
-        // Der Text landet unverändert auf der Website: aktive Inhalte nimmt die Schnittstelle deshalb nicht an
-        if (preg_match('~<\s*(script|iframe|object|embed|form|meta|link|base)\b|<[^>]*\son\w+\s*=|javascript:~i', $html)) {
-            $log->save('itrkapi', ucfirst($type) . ' (' . $code . ') abgelehnt: enthält aktive Inhalte');
-            $LTI->send_ERROR('Der Rechtstext enthält nicht erlaubte Inhalte.', '6');
-            return;
-        }
         $endpoints = $this->endpoints;
-        $key = null;
-        foreach (array($code, self::initKey) as $lc) {
-            foreach ($endpoints as $k => $endpoint) {
-                if ($endpoint['r'] === $type && ($endpoint['lc'] ?? '') === $lc && !empty($endpoint['p']) && !empty($endpoint['f'])) { $key = $k; break 2; }
-            }
+        $endpoint = array('r' => $endpoints[$key]['r'], 'l' => $endpoints[$key]['l'], 'p' => $pageID, 'f' => $fieldID, 'lc' => self::initKey);
+        $sprache = strtolower(trim($sprache));
+        if (preg_match('/^[a-z]{2}$/D', $sprache)) $endpoint['s'] = $sprache;
+        else if ($sprache !== '') $this->error('Die Sprache besteht aus zwei Buchstaben, zum Beispiel de.');
+
+        list($page, $field) = $this->ziel($endpoint);
+        if (!$page) $endpoint['f'] = 0;
+        else foreach ($endpoints as $k => $anderer) {
+            $getrennt = $field->type instanceof FieldtypeLanguageInterface && (int) $anderer['l'] !== (int) $endpoint['l'];
+            if ($k === $key || $getrennt || (int) ($anderer['p'] ?? 0) !== $pageID || (int) ($anderer['f'] ?? 0) !== $fieldID) continue;
+            $this->error('Dieses Feld ist schon für ' . $this->titel($anderer) . ' eingestellt, die Texte würden sich gegenseitig ersetzen. Bitte ein anderes wählen.');
+            $endpoint['f'] = 0;
+            break;
         }
-        if ($key === null) { $LTI->send_ERROR('Fehler beim Speichern des Rechtstextes. Endpunkt nicht gefunden.'); return; }
+        $alt = $endpoints[$key];
+        if ($endpoint['f'] && !empty($alt['t']) && (int) $alt['p'] === $pageID && (int) $alt['f'] === $fieldID) $endpoint['t'] = $alt['t'];
 
-        $page = $this->wire()->pages->get((int) $endpoints[$key]['p']);
-        $field = $this->wire()->fields->get((int) $endpoints[$key]['f']);
-        if (!$page->id || !$field || !$page->hasField($field)) { $LTI->send_ERROR('Fehler beim Speichern des Rechtstextes. Seite oder Feld fehlt.'); return; }
-
-        $this->setUserLanguage($endpoints[$key]['l']);
-        $page->of(false);
-        $bisher = (string) $page->getUnformatted($field->name);
-        if ($bisher !== $html) $this->aufheben($page, $field, $bisher);
-        $page->set($field->name, $html);
-        if (!$page->save($field->name)) { $LTI->send_ERROR('Fehler beim Speichern des Rechtstextes. Datenbankerror.'); return; }
-        $page->save(); // Änderungsdatum für die Sitemap
-
-        $endpoints[$key]['t'] = time();
-        $endpoints[$key]['lc'] = $code;
-        $this->wire()->modules->saveConfig($this, array('endpoints' => $endpoints, 'token' => $token));
-        $log->save('itrkapi', ucfirst($type) . ' (' . $code . ') übernommen');
-        $LTI->send_SUCCESS();
+        $endpoints[$key] = $endpoint;
+        $this->speichern($endpoints, $this->token);
+        if ($endpoint['f']) $this->message('Einstellungen gespeichert');
+        else if ($pageID) $this->warning('Seite gespeichert. Bitte noch das Feld wählen.');
     }
+
+    /** Vorschlag aus dem Namen der Sprache in ProcessWire: "en" oder "en-gb" ergibt "en", "default" nichts */
+    protected function vermuteteSprache(int $language): string
+    {
+        $languages = $this->wire()->languages;
+        $name = $languages ? (string) $languages->get($language)->name : '';
+        return preg_match('/^([a-z]{2})(?:[-_][a-z]{2})?$/D', $name, $m) ? $m[1] : '';
+    }
+
+    /* ---------------------------------------------------------------- Installation */
 
     public function ___install()
     {
         $this->installPage(self::pageName, 'setup', 'Rechtstexte');
+        $this->neuerToken();
     }
 
     public function ___uninstall()
     {
         $this->uninstallPage();
+        $this->wire()->cache->delete('itrk-vorige-*');
     }
 }
