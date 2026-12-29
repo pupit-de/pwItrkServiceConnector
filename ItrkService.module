@@ -15,7 +15,6 @@ use ITRechtKanzlei\LegalText\Sdk\LTIPushData;
 
 class ItrkService extends Process
 {
-    const version = '0.4.1';
     const pageName = 'itrkservice';
     const apiPageName = 'itrkapi';
     const logName = 'itrkapi';
@@ -27,7 +26,7 @@ class ItrkService extends Process
     {
         return array(
             'title' => 'IT-Recht Kanzlei: Rechtstexte',
-            'version' => self::version,
+            'version' => '0.4.1', // als fester Text, sonst zeigt das Modulverzeichnis von ProcessWire 0.0.0
             'summary' => 'Übernimmt Rechtstexte (Impressum, Datenschutz …) automatisch von der IT-Recht Kanzlei.',
             'author' => '.pupit GmbH',
             'href' => 'https://github.com/pupit-de/pwItrkServiceConnector',
@@ -203,7 +202,7 @@ class ItrkService extends Process
         require_once(__DIR__ . '/sdk/require_all.php');
         require_once(__DIR__ . '/ItrkServiceHandler.php');
 
-        $lti = new LTI(new ItrkServiceHandler($this), $this->wire()->config->version, self::version);
+        $lti = new LTI(new ItrkServiceHandler($this), $this->wire()->config->version, self::getModuleInfo()['version']);
         $lti->setErrorCallback(function (\Throwable $e) {
             // Anfragen ohne Daten kommen von Suchrobotern, die Prüfung der Verbindung ist kein Fehler
             if (in_array($e->getCode(), array(LTIError::PARSING_ERROR, LTIError::VALID_AUTH_TOKEN), true)) return;
