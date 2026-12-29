@@ -15,7 +15,7 @@ use ITRechtKanzlei\LegalText\Sdk\LTIPushData;
 
 class ItrkService extends Process
 {
-    const version = '0.4.0';
+    const version = '0.4.1';
     const pageName = 'itrkservice';
     const apiPageName = 'itrkapi';
     const logName = 'itrkapi';
@@ -152,9 +152,12 @@ class ItrkService extends Process
         if (!$page->save()) throw new WireException('Der Text ließ sich nicht speichern.');
     }
 
+    /** Ohne Zusatz für die Standardsprache: So bleibt die Fassung nach dem Update von 0.3 und nach dem Einrichten weiterer Sprachen auffindbar */
     protected function cacheName(Page $page, Field $field, int $language): string
     {
-        return "itrk-vorige-$page->id-$field->id" . ($language ? "-$language" : '');
+        $languages = $this->wire()->languages;
+        $standard = $languages ? (int) $languages->getDefault()->id : 0;
+        return "itrk-vorige-$page->id-$field->id" . ($language === $standard ? '' : "-$language");
     }
 
     /** Fassung, die vor der letzten Änderung auf der Seite stand: ['html' => …, 'zeit' => …] oder null */
